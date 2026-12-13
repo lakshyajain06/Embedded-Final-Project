@@ -30,6 +30,7 @@ uint32_t dropCount = 0;
 uint32_t lastDropMs = 0;
 bool dropPending = false;
 MotionSample eventWindow[windowSamples];
+size_t eventSampleCount = 0;
 uint32_t nextSampleUs;
 uint32_t eventTimeMs;
 uint32_t alertTriggerMs;
@@ -194,7 +195,8 @@ void enterStage(Stage next, uint32_t nowMs) {
     usbCollectionEnd = "C,stopped";
   }
   if (stage == Stage::alert) stopBeep();
-  if (next == Stage::normal || next == Stage::fall) detector.resetWindow();
+  if (next == Stage::normal) detector.resetWindow();
+  if (next == Stage::fall) detector.startAnalysis();
   if (next == Stage::normal) dropPending = false;
   dropDetector.reset();
   stage = next;
@@ -207,7 +209,8 @@ void enterStage(Stage next, uint32_t nowMs) {
 }
 
 void recordEvent(uint32_t nowMs) {
-  for (size_t i = 0; i < windowSamples; ++i) eventWindow[i] = detector.at(i);
+  eventSampleCount = detector.sampleCount();
+  for (size_t i = 0; i < eventSampleCount; ++i) eventWindow[i] = detector.at(i);
   dumpRow = noDump;
   eventTimeMs = nowMs;
   alertTriggerMs = nowMs;
@@ -479,7 +482,7 @@ void serviceSerial() {
     Serial.println("offset_ms,ax,ay,az,gx,gy,gz");
   } else {
     const MotionSample& sample = eventWindow[dumpRow - 1];
-    const int offsetMs = (static_cast<int>(dumpRow) - static_cast<int>(windowSamples)) *
+    const int offsetMs = (static_cast<int>(dumpRow) - static_cast<int>(eventSampleCount)) *
                          static_cast<int>(samplePeriodUs / 1000);
     char line[64];
     snprintf(line, sizeof(line), "%d,%d,%d,%d,%d,%d,%d\n", offsetMs,
@@ -487,7 +490,7 @@ void serviceSerial() {
              sample.gyro[0], sample.gyro[1], sample.gyro[2]);
     Serial.print(line);
   }
-  ++dumpRow;
+  if (++dumpRow > eventSampleCount) dumpRow = noDump;
 }
 
 void streamSample(uint32_t nowMs, const MotionSample& sample, ReadResult result) {
@@ -555,7 +558,7 @@ void loop() {
     if (result == ReadResult::valid) {
       invalidSamples = 0;
       ++validSamples;
-      if (stage == Stage::fall && detector.add(sample)) recordEvent(nowMs);
+      if (checkingForDrop && detector.add(sample, stage == Stage::fall)) recordEvent(nowMs);
     } else {
       if (result == ReadResult::failed) {
         ++failedReads;

@@ -6,6 +6,8 @@
 
 constexpr size_t sampleRateHz = 50;
 constexpr size_t windowSamples = 3 * sampleRateHz;
+constexpr size_t motionWindowSamples = 3 * sampleRateHz / 2;
+constexpr size_t motionStepSamples = sampleRateHz / 5;
 constexpr float triggerAccelRms = 0.90f;
 constexpr float triggerGyroRms = 150.0f;
 constexpr float triggerJerkRms = 50.0f;
@@ -29,18 +31,25 @@ class MotionDetector {
  public:
   void resetWindow() {
     next = 0;
-    count = 0;
+    historyCount = 0;
+    startAnalysis();
+  }
+
+  void startAnalysis() {
+    analysisCount = 0;
     sinceAnalysis = 0;
     candidateWindows = 0;
   }
 
-  bool add(const MotionSample& sample) {
+  bool add(const MotionSample& sample, bool analyze = true) {
     samples[next] = sample;
     next = (next + 1) % windowSamples;
-    if (count < windowSamples) {
-      ++count;
-      if (count < windowSamples) return false;
-    } else if (++sinceAnalysis < sampleRateHz / 2) {
+    if (historyCount < windowSamples) ++historyCount;
+    if (!analyze) return false;
+    if (analysisCount < motionWindowSamples) {
+      ++analysisCount;
+      if (analysisCount < motionWindowSamples) return false;
+    } else if (++sinceAnalysis < motionStepSamples) {
       return false;
     }
     sinceAnalysis = 0;
@@ -64,8 +73,9 @@ class MotionDetector {
   }
 
   const MotionSample& at(size_t i) const {
-    return samples[(next + i) % windowSamples];
+    return samples[(next + windowSamples - historyCount + i) % windowSamples];
   }
+  size_t sampleCount() const { return historyCount; }
   const MotionFeatures& features() const { return latest; }
 
  private:
@@ -74,15 +84,21 @@ class MotionDetector {
   float accelMean[3]{};
   float gyroMean[3]{};
   size_t next = 0;
-  size_t count = 0;
+  size_t historyCount = 0;
+  size_t analysisCount = 0;
   size_t sinceAnalysis = 0;
   unsigned candidateWindows = 0;
+
+  const MotionSample& motionSample(size_t i) const {
+    return samples[(next + windowSamples - motionWindowSamples + i) % windowSamples];
+  }
 
   void measureEnergy(float& accelRms, float& gyroRms) {
     float accelVariance = 0, gyroVariance = 0;
     for (size_t axis = 0; axis < 3; ++axis) {
       float accelSum = 0, accelSquares = 0, gyroSum = 0, gyroSquares = 0;
-      for (const MotionSample& sample : samples) {
+      for (size_t i = 0; i < motionWindowSamples; ++i) {
+        const MotionSample& sample = motionSample(i);
         const float a = sample.accel[axis];
         const float g = sample.gyro[axis];
         accelSum += a;
@@ -90,10 +106,10 @@ class MotionDetector {
         gyroSum += g;
         gyroSquares += g * g;
       }
-      accelMean[axis] = accelSum / windowSamples;
-      gyroMean[axis] = gyroSum / windowSamples;
-      accelVariance += accelSquares / windowSamples - accelMean[axis] * accelMean[axis];
-      gyroVariance += gyroSquares / windowSamples - gyroMean[axis] * gyroMean[axis];
+      accelMean[axis] = accelSum / motionWindowSamples;
+      gyroMean[axis] = gyroSum / motionWindowSamples;
+      accelVariance += accelSquares / motionWindowSamples - accelMean[axis] * accelMean[axis];
+      gyroVariance += gyroSquares / motionWindowSamples - gyroMean[axis] * gyroMean[axis];
     }
     accelRms = sqrtf(fmaxf(0, accelVariance)) * accelGPerCount;
     gyroRms = sqrtf(fmaxf(0, gyroVariance)) * gyroDpsPerCount;
@@ -101,9 +117,9 @@ class MotionDetector {
 
   float measureJerk() const {
     float squaredChanges = 0;
-    const MotionSample* previous = &at(0);
-    for (size_t i = 1; i < windowSamples; ++i) {
-      const MotionSample& current = at(i);
+    const MotionSample* previous = &motionSample(0);
+    for (size_t i = 1; i < motionWindowSamples; ++i) {
+      const MotionSample& current = motionSample(i);
       for (size_t axis = 0; axis < 3; ++axis) {
         const float change = static_cast<float>(current.accel[axis]) - previous->accel[axis];
         squaredChanges += change * change;
@@ -111,7 +127,7 @@ class MotionDetector {
       previous = &current;
     }
     // Convert the RMS difference between adjacent 50 Hz samples to g/s.
-    return sqrtf(squaredChanges / (windowSamples - 1)) * accelGPerCount * sampleRateHz;
+    return sqrtf(squaredChanges / (motionWindowSamples - 1)) * accelGPerCount * sampleRateHz;
   }
 
   float measureRhythm(const int16_t (MotionSample::*axes)[3], const float* mean) const {
@@ -121,9 +137,9 @@ class MotionDetector {
     float best = 0;
     for (size_t lag = 4; lag <= maxRepeatLagSamples; ++lag) {
       float dot = 0, firstPower = 0, secondPower = 0;
-      for (size_t i = lag; i < windowSamples; ++i) {
-        const MotionSample& first = at(i - lag);
-        const MotionSample& second = at(i);
+      for (size_t i = lag; i < motionWindowSamples; ++i) {
+        const MotionSample& first = motionSample(i - lag);
+        const MotionSample& second = motionSample(i);
         for (size_t axis = 0; axis < 3; ++axis) {
           const float a = (first.*axes)[axis] - mean[axis];
           const float b = (second.*axes)[axis] - mean[axis];

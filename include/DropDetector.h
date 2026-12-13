@@ -10,6 +10,7 @@ class DropDetector {
   }
 
   bool add(const int16_t (&accel)[3], uint32_t nowMs) {
+    // Compare the three-axis magnitude so board orientation does not matter.
     float magnitudeSquared = 0;
     for (int16_t raw : accel) {
       const float axisG = raw * accelGPerCount;
@@ -38,9 +39,9 @@ class DropDetector {
   }
 
  private:
-  static constexpr float lowAccelerationG = 0.35f;
-  static constexpr float impactG = 2.5f;
-  static constexpr unsigned requiredLowSamples = 3;
+  static constexpr float lowAccelerationG = 0.65f;
+  static constexpr float impactG = 3.0f;
+  static constexpr unsigned requiredLowSamples = 2;
   static constexpr uint32_t impactWindowMs = 500;
   unsigned lowSamples = 0;
   uint32_t lowEndedMs = 0;
