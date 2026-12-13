@@ -6,18 +6,22 @@
 
 constexpr size_t sampleRateHz = 50;
 constexpr size_t windowSamples = 3 * sampleRateHz;
-constexpr float triggerAccelRms = 0.22f;
-constexpr float triggerGyroRms = 45.0f;
+constexpr float triggerAccelRms = 0.90f;
+constexpr float triggerGyroRms = 150.0f;
+constexpr float triggerJerkRms = 50.0f;
 constexpr float triggerCorrelation = 0.50f;
+constexpr float accelGPerCount = 0.000488f;
+constexpr float gyroDpsPerCount = 0.070f;
 
 struct MotionSample {
-  int16_t accel[3];  // Raw counts, 0.244 mg/count.
-  int16_t gyro[3];   // Raw counts, 0.035 degrees/second/count.
+  int16_t accel[3];
+  int16_t gyro[3];
 };
 
 struct MotionFeatures {
   float accelRms = 0;
   float gyroRms = 0;
+  float jerkRms = 0;
   float correlation = 0;
 };
 
@@ -28,7 +32,6 @@ class MotionDetector {
     count = 0;
     sinceAnalysis = 0;
     candidateWindows = 0;
-    quietWindows = 0;
   }
 
   bool add(const MotionSample& sample) {
@@ -43,27 +46,20 @@ class MotionDetector {
     sinceAnalysis = 0;
 
     measureEnergy(latest.accelRms, latest.gyroRms);
+    latest.jerkRms = measureJerk();
+    const bool motionCandidate = latest.accelRms >= triggerAccelRms &&
+                                 latest.gyroRms >= triggerGyroRms &&
+                                 latest.jerkRms >= triggerJerkRms;
     latest.correlation = 0;
-    if (latest.accelRms >= triggerAccelRms) latest.correlation = measureRhythm();
-    if (latched) {
-      // Six quiet decisions, spaced half a second apart, before another alert.
-      quietWindows = latest.accelRms < 0.12f && latest.gyroRms < 25.0f
-                         ? quietWindows + 1 : 0;
-      if (quietWindows >= 6) {
-        latched = false;
-        quietWindows = 0;
-      }
-      return false;
+    if (motionCandidate) {
+      latest.correlation = fmaxf(measureRhythm(&MotionSample::accel, accelMean),
+                                measureRhythm(&MotionSample::gyro, gyroMean));
     }
-
     // Demonstration thresholds for sustained vigorous, rhythmic wrist motion.
-    const bool candidate = latest.accelRms >= triggerAccelRms &&
-                           latest.gyroRms >= triggerGyroRms &&
-                           latest.correlation >= triggerCorrelation;
+    const bool candidate = motionCandidate && latest.correlation >= triggerCorrelation;
     candidateWindows = candidate ? candidateWindows + 1 : 0;
     if (candidateWindows < 2) return false;
     candidateWindows = 0;
-    latched = true;
     return true;
   }
 
@@ -76,12 +72,11 @@ class MotionDetector {
   MotionSample samples[windowSamples]{};
   MotionFeatures latest;
   float accelMean[3]{};
+  float gyroMean[3]{};
   size_t next = 0;
   size_t count = 0;
   size_t sinceAnalysis = 0;
   unsigned candidateWindows = 0;
-  unsigned quietWindows = 0;
-  bool latched = false;
 
   void measureEnergy(float& accelRms, float& gyroRms) {
     float accelVariance = 0, gyroVariance = 0;
@@ -96,33 +91,49 @@ class MotionDetector {
         gyroSquares += g * g;
       }
       accelMean[axis] = accelSum / windowSamples;
-      const float gyroMean = gyroSum / windowSamples;
+      gyroMean[axis] = gyroSum / windowSamples;
       accelVariance += accelSquares / windowSamples - accelMean[axis] * accelMean[axis];
-      gyroVariance += gyroSquares / windowSamples - gyroMean * gyroMean;
+      gyroVariance += gyroSquares / windowSamples - gyroMean[axis] * gyroMean[axis];
     }
-    accelRms = sqrtf(fmaxf(0, accelVariance)) * 0.000244f;
-    gyroRms = sqrtf(fmaxf(0, gyroVariance)) * 0.035f;
+    accelRms = sqrtf(fmaxf(0, accelVariance)) * accelGPerCount;
+    gyroRms = sqrtf(fmaxf(0, gyroVariance)) * gyroDpsPerCount;
   }
 
-  float measureRhythm() const {
-    // Look for a reversal followed by a repeat after roughly one 2–6 Hz cycle.
+  float measureJerk() const {
+    float squaredChanges = 0;
+    const MotionSample* previous = &at(0);
+    for (size_t i = 1; i < windowSamples; ++i) {
+      const MotionSample& current = at(i);
+      for (size_t axis = 0; axis < 3; ++axis) {
+        const float change = static_cast<float>(current.accel[axis]) - previous->accel[axis];
+        squaredChanges += change * change;
+      }
+      previous = &current;
+    }
+    // Convert the RMS difference between adjacent 50 Hz samples to g/s.
+    return sqrtf(squaredChanges / (windowSamples - 1)) * accelGPerCount * sampleRateHz;
+  }
+
+  float measureRhythm(const int16_t (MotionSample::*axes)[3], const float* mean) const {
+    // Look for a reversal and a repeat at a lag of 160–500 ms at 50 Hz.
+    constexpr size_t maxRepeatLagSamples = sampleRateHz / 2;
     bool reversed = false;
     float best = 0;
-    for (size_t lag = 4; lag <= 25; ++lag) {
+    for (size_t lag = 4; lag <= maxRepeatLagSamples; ++lag) {
       float dot = 0, firstPower = 0, secondPower = 0;
       for (size_t i = lag; i < windowSamples; ++i) {
         const MotionSample& first = at(i - lag);
         const MotionSample& second = at(i);
         for (size_t axis = 0; axis < 3; ++axis) {
-          const float a = first.accel[axis] - accelMean[axis];
-          const float b = second.accel[axis] - accelMean[axis];
+          const float a = (first.*axes)[axis] - mean[axis];
+          const float b = (second.*axes)[axis] - mean[axis];
           dot += a * b;
           firstPower += a * a;
           secondPower += b * b;
         }
       }
       const float scale = sqrtf(firstPower * secondPower);
-      if (dot < -0.2f * scale) reversed = true;
+      if (dot < -0.1f * scale) reversed = true;
       if (reversed && lag >= 8 && scale > 0) best = fmaxf(best, dot / scale);
     }
     return best;
