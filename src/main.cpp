@@ -1,14 +1,12 @@
 #include <Arduino.h>
-#include <Wire.h>
 #include <bluefruit.h>
-#include <hal/nrf_pwm.h>
 
 #include "DropDetector.h"
+#include "Imu.h"
 #include "MotionDetector.h"
-#include "VoiceClip.h"
+#include "VoicePlayback.h"
 
 namespace {
-constexpr uint8_t imuAddress = 0x6A;
 constexpr uint32_t samplePeriodUs = 1000000 / sampleRateHz;
 constexpr uint32_t fallWatchDurationMs = 10000;
 constexpr uint32_t warningDurationMs = 20000;
@@ -19,9 +17,6 @@ constexpr uint32_t notificationRetryMs = 250;
 constexpr uint8_t buzzerPin = D2;
 constexpr unsigned int buzzerFrequencyHz = 4000;
 constexpr unsigned long buzzerDurationMs = 400;
-constexpr uint32_t voicePwmOwner = 0x566f6963;
-alignas(4) uint16_t voiceDuty[sizeof(voiceClip)];
-bool voicePlaying = false;
 constexpr size_t noDump = windowSamples + 1;
 
 BLEUart bleUart;
@@ -51,7 +46,6 @@ bool watchCollectionUsb = false;
 bool usbStageAnnounced = false;
 const char* usbCollectionEnd = nullptr;
 uint32_t sampleIndex = 0;
-enum class ReadResult { valid, failed, clipped };
 
 enum class Stage : uint8_t {
   normal = 0,
@@ -75,58 +69,6 @@ bool collecting() {
          stage == Stage::collectSeizure || stage == Stage::collectNormal;
 }
 
-bool writeRegister(uint8_t reg, uint8_t value) {
-  Wire1.beginTransmission(imuAddress);
-  Wire1.write(reg);
-  Wire1.write(value);
-  return Wire1.endTransmission() == 0;
-}
-
-bool readRegisters(uint8_t reg, uint8_t* data, size_t length) {
-  Wire1.beginTransmission(imuAddress);
-  Wire1.write(reg);
-  if (Wire1.endTransmission() != 0 ||
-      Wire1.requestFrom(imuAddress, length) != length) {
-    return false;
-  }
-  for (size_t i = 0; i < length; ++i) data[i] = Wire1.read();
-  return true;
-}
-
-bool startImu() {
-  pinMode(PIN_LSM6DS3TR_C_POWER, OUTPUT);
-  // The Sense powers its IMU from a GPIO. Use the drive setting in Seeed's driver.
-  nrf_gpio_cfg(g_ADigitalPinMap[PIN_LSM6DS3TR_C_POWER], NRF_GPIO_PIN_DIR_OUTPUT,
-               NRF_GPIO_PIN_INPUT_DISCONNECT, NRF_GPIO_PIN_NOPULL,
-               NRF_GPIO_PIN_H0H1, NRF_GPIO_PIN_NOSENSE);
-  digitalWrite(PIN_LSM6DS3TR_C_POWER, HIGH);
-  delay(20);
-  Wire1.begin();
-  uint8_t id;
-  return readRegisters(0x0F, &id, 1) && id == 0x6A &&
-         writeRegister(0x12, 0x44) &&  // Block data updates, auto-increment.
-         writeRegister(0x10, 0x44) &&  // Accel: 104 Hz, ±16 g.
-         writeRegister(0x11, 0x4C);    // Gyro: 104 Hz, ±2000 degrees/s.
-}
-
-int16_t readLe16(const uint8_t* bytes) {
-  return static_cast<int16_t>(bytes[0] | (bytes[1] << 8));
-}
-
-ReadResult readMotion(MotionSample& sample) {
-  uint8_t data[12];
-  if (!readRegisters(0x22, data, sizeof(data))) return ReadResult::failed;
-  bool clipped = false;
-  for (size_t axis = 0; axis < 3; ++axis) {
-    sample.gyro[axis] = readLe16(data + axis * 2);
-    sample.accel[axis] = readLe16(data + 6 + axis * 2);
-    if (abs(sample.accel[axis]) >= 32760 || abs(sample.gyro[axis]) >= 32760) {
-      clipped = true;
-    }
-  }
-  return clipped ? ReadResult::clipped : ReadResult::valid;
-}
-
 bool startBle() {
   Bluefruit.configPrphBandwidth(BANDWIDTH_HIGH);
   if (!Bluefruit.begin()) return false;
@@ -141,44 +83,8 @@ bool startBle() {
   return Bluefruit.Advertising.start(0);
 }
 
-void stopVoice() {
-  if (!voicePlaying) return;
-  nrf_pwm_task_trigger(NRF_PWM2, NRF_PWM_TASK_STOP);
-  nrf_pwm_disable(NRF_PWM2);
-  NRF_PWM2->PSEL.OUT[0] = NRF_PWM_PIN_NOT_CONNECTED;
-  HwPWM2.releaseOwnership(voicePwmOwner);
-  digitalWrite(buzzerPin, LOW);
-  voicePlaying = false;
-}
-
-bool startVoice() {
-  if (buzzerActive) return false;
-  stopVoice();
-  noTone(buzzerPin);
-  if (!HwPWM2.takeOwnership(voicePwmOwner)) return false;
-  for (size_t i = 0; i < sizeof(voiceClip); ++i) voiceDuty[i] = 0x8000u | voiceClip[i];
-
-  uint32_t pins[] = {g_ADigitalPinMap[buzzerPin], NRF_PWM_PIN_NOT_CONNECTED,
-                    NRF_PWM_PIN_NOT_CONNECTED, NRF_PWM_PIN_NOT_CONNECTED};
-  nrf_pwm_pins_set(NRF_PWM2, pins);
-  // 16 MHz / 256 gives the carrier. Hold each sample for four carrier periods.
-  nrf_pwm_configure(NRF_PWM2, NRF_PWM_CLK_16MHz, NRF_PWM_MODE_UP, 256);
-  nrf_pwm_decoder_set(NRF_PWM2, NRF_PWM_LOAD_COMMON, NRF_PWM_STEP_AUTO);
-  nrf_pwm_values_t values{};
-  values.p_common = voiceDuty;
-  const nrf_pwm_sequence_t sequence{values, sizeof(voiceClip), 3, 0};
-  nrf_pwm_sequence_set(NRF_PWM2, 0, &sequence);
-  nrf_pwm_loop_set(NRF_PWM2, 0);
-  nrf_pwm_event_clear(NRF_PWM2, NRF_PWM_EVENT_STOPPED);
-  nrf_pwm_shorts_set(NRF_PWM2, NRF_PWM_SHORT_SEQEND0_STOP_MASK);
-  nrf_pwm_enable(NRF_PWM2);
-  nrf_pwm_task_trigger(NRF_PWM2, NRF_PWM_TASK_SEQSTART0);
-  voicePlaying = true;
-  return true;
-}
-
 void startBeep(unsigned long durationMs) {
-  stopVoice();
+  stopVoice(buzzerPin);
   buzzerStartedMs = millis();
   buzzerActive = true;
   tone(buzzerPin, buzzerFrequencyHz, durationMs);
@@ -275,17 +181,29 @@ void serviceBleCommand(uint32_t nowMs) {
 
 void advanceStage(uint32_t nowMs) {
   const uint32_t elapsed = nowMs - stageStartedMs;
-  if (stage == Stage::fall && elapsed >= fallWatchDurationMs) {
-    enterStage(Stage::normal, nowMs);
-  } else if (stage == Stage::warning && elapsed >= warningDurationMs) {
-    enterStage(Stage::alert, nowMs);
-  } else if (stage == Stage::readyForCollect && elapsed >= readyDurationMs) {
-    enterStage(requestedCollection, nowMs);
-  } else if ((stage == Stage::collectSeizure && elapsed >= seizureCollectionMs) ||
-             (stage == Stage::collectNormal && elapsed >= normalCollectionMs)) {
-    enterStage(Stage::normal, nowMs);
-    normalMessage = "DONE";
-    usbCollectionEnd = "C,done";
+  switch (stage) {
+    case Stage::fall:
+      if (elapsed >= fallWatchDurationMs) enterStage(Stage::normal, nowMs);
+      break;
+    case Stage::warning:
+      if (elapsed >= warningDurationMs) enterStage(Stage::alert, nowMs);
+      break;
+    case Stage::readyForCollect:
+      if (elapsed >= readyDurationMs) enterStage(requestedCollection, nowMs);
+      break;
+    case Stage::collectSeizure:
+    case Stage::collectNormal: {
+      const uint32_t duration = stage == Stage::collectSeizure ? seizureCollectionMs : normalCollectionMs;
+      if (elapsed >= duration) {
+        enterStage(Stage::normal, nowMs);
+        normalMessage = "DONE";
+        usbCollectionEnd = "C,done";
+      }
+      break;
+    }
+    case Stage::normal:
+    case Stage::alert:
+      break;
   }
 }
 
@@ -372,6 +290,109 @@ void streamBleSample(uint32_t nowMs, const MotionSample& sample, ReadResult resu
   bleUart.write(packet, sizeof(packet));
 }
 
+void printBoardStatus() {
+  Serial.print(imuReady ? "IMU OK" : "IMU init failed");
+  Serial.print(bleReady ? ", BLE started" : ", BLE start failed");
+  Serial.print(Bluefruit.connected() ? ", connected" : ", disconnected");
+  Serial.print(Bluefruit.connected() && bleUart.notifyEnabled() ? ", subscribed" : ", no subscription");
+  Serial.print(", I2C errors=");
+  Serial.print(failedReads);
+  Serial.print(", clipped=");
+  Serial.println(clippedReads);
+}
+
+void printMotionMetrics() {
+  const MotionFeatures& motion = detector.features();
+  Serial.print("samples=");
+  Serial.print(validSamples);
+  Serial.print(", accel_g=");
+  Serial.print(motion.accelRms, 2);
+  Serial.print(", gyro_dps=");
+  Serial.print(motion.gyroRms, 1);
+  Serial.print(", jerk_g_per_s=");
+  Serial.print(motion.jerkRms, 1);
+  Serial.print(", correlation=");
+  Serial.print(motion.correlation, 2);
+  Serial.print(", drops=");
+  Serial.print(dropCount);
+  if (dropCount > 0) {
+    Serial.print(", last_drop_ms=");
+    Serial.print(lastDropMs);
+  }
+  Serial.println();
+}
+
+void testBleNotification() {
+  const char message[] = "TEST ALERT";
+  if (Bluefruit.connected() && bleUart.notifyEnabled() &&
+      bleUart.write(reinterpret_cast<const uint8_t*>(message), sizeof(message) - 1)) {
+    Serial.println("BLE test sent");
+  } else {
+    Serial.println("BLE test pending: connect and enable TX notifications");
+  }
+}
+
+void writeEventRow() {
+  if (eventNumber == 0) {
+    Serial.println("No recorded event");
+    dumpRow = noDump;
+    return;
+  }
+  if (dumpRow == 0) {
+    char header[64];
+    snprintf(header, sizeof(header), "event=%lu,trigger_ms=%lu\n",
+             static_cast<unsigned long>(eventNumber),
+             static_cast<unsigned long>(eventTimeMs));
+    Serial.print(header);
+    Serial.println("offset_ms,ax,ay,az,gx,gy,gz");
+  } else {
+    const MotionSample& sample = eventWindow[dumpRow - 1];
+    const int offsetMs = (static_cast<int>(dumpRow) - static_cast<int>(eventSampleCount)) *
+                         static_cast<int>(samplePeriodUs / 1000);
+    char line[64];
+    snprintf(line, sizeof(line), "%d,%d,%d,%d,%d,%d,%d\n", offsetMs,
+             sample.accel[0], sample.accel[1], sample.accel[2],
+             sample.gyro[0], sample.gyro[1], sample.gyro[2]);
+    Serial.print(line);
+  }
+  if (++dumpRow > eventSampleCount) dumpRow = noDump;
+}
+
+void handleSerialCommand(int command) {
+  switch (command) {
+    case 'w':
+      Serial.println(imuReady ? "IMU COLLECTION 1" : "IMU init failed");
+      watchCollectionUsb = imuReady;
+      usbStageAnnounced = false;
+      usbCollectionEnd = nullptr;
+      break;
+    case 'l':
+      Serial.println(imuReady ? "IMU STREAM 1" : "IMU init failed");
+      streamImu = imuReady;
+      break;
+    case 's':
+      printBoardStatus();
+      break;
+    case 'm':
+      printMotionMetrics();
+      break;
+    case 't':
+      testBleNotification();
+      break;
+    case 'd':
+      dumpRow = 0;
+      break;
+    case 'b':
+      if (stage == Stage::normal) startBeep(buzzerDurationMs);
+      break;
+    case 'v': {
+      const bool started = !buzzerActive && startVoice(buzzerPin);
+      Serial.println(started ? "Voice test started" : "Voice PWM busy");
+      break;
+    }
+  }
+}
+
 void serviceSerial() {
   if (!Serial) {
     dumpRow = noDump;
@@ -415,85 +436,8 @@ void serviceSerial() {
     lastSerialEvent = eventNumber;
     return;
   }
-  const int command = dumpRow == noDump ? Serial.read() : -1;
-  if (command == 'w') {
-    Serial.println(imuReady ? "IMU COLLECTION 1" : "IMU init failed");
-    watchCollectionUsb = imuReady;
-    usbStageAnnounced = false;
-    usbCollectionEnd = nullptr;
-    return;
-  }
-  if (command == 'l') {
-    Serial.println(imuReady ? "IMU STREAM 1" : "IMU init failed");
-    streamImu = imuReady;
-    return;
-  }
-  if (command == 's') {
-    Serial.print(imuReady ? "IMU OK" : "IMU init failed");
-    Serial.print(bleReady ? ", BLE started" : ", BLE start failed");
-    Serial.print(Bluefruit.connected() ? ", connected" : ", disconnected");
-    Serial.print(Bluefruit.connected() && bleUart.notifyEnabled() ? ", subscribed" : ", no subscription");
-    Serial.print(", I2C errors=");
-    Serial.print(failedReads);
-    Serial.print(", clipped=");
-    Serial.println(clippedReads);
-  }
-  if (command == 'm') {
-    const MotionFeatures& motion = detector.features();
-    Serial.print("samples=");
-    Serial.print(validSamples);
-    Serial.print(", accel_g=");
-    Serial.print(motion.accelRms, 2);
-    Serial.print(", gyro_dps=");
-    Serial.print(motion.gyroRms, 1);
-    Serial.print(", jerk_g_per_s=");
-    Serial.print(motion.jerkRms, 1);
-    Serial.print(", correlation=");
-    Serial.print(motion.correlation, 2);
-    Serial.print(", drops=");
-    Serial.print(dropCount);
-    if (dropCount > 0) {
-      Serial.print(", last_drop_ms=");
-      Serial.print(lastDropMs);
-    }
-    Serial.println();
-  }
-  if (command == 't') {
-    const char message[] = "TEST ALERT";
-    if (Bluefruit.connected() && bleUart.notifyEnabled() &&
-        bleUart.write(reinterpret_cast<const uint8_t*>(message), sizeof(message) - 1)) {
-      Serial.println("BLE test sent");
-    } else {
-      Serial.println("BLE test pending: connect and enable TX notifications");
-    }
-  }
-  if (command == 'd') dumpRow = 0;
-  if (command == 'b' && stage == Stage::normal) startBeep(buzzerDurationMs);
-  if (command == 'v') Serial.println(startVoice() ? "Voice test started" : "Voice PWM busy");
-  if (dumpRow == noDump) return;
-  if (eventNumber == 0) {
-    Serial.println("No recorded event");
-    dumpRow = noDump;
-    return;
-  }
-  if (dumpRow == 0) {
-    char header[64];
-    snprintf(header, sizeof(header), "event=%lu,trigger_ms=%lu\n",
-             static_cast<unsigned long>(eventNumber),
-             static_cast<unsigned long>(eventTimeMs));
-    Serial.print(header);
-    Serial.println("offset_ms,ax,ay,az,gx,gy,gz");
-  } else {
-    const MotionSample& sample = eventWindow[dumpRow - 1];
-    const int offsetMs = (static_cast<int>(dumpRow) - static_cast<int>(eventSampleCount)) *
-                         static_cast<int>(samplePeriodUs / 1000);
-    char line[64];
-    snprintf(line, sizeof(line), "%d,%d,%d,%d,%d,%d,%d\n", offsetMs,
-             sample.accel[0], sample.accel[1], sample.accel[2],
-             sample.gyro[0], sample.gyro[1], sample.gyro[2]);
-    Serial.print(line);
-  }
-  if (++dumpRow > eventSampleCount) dumpRow = noDump;
+  if (dumpRow == noDump) handleSerialCommand(Serial.read());
+  if (dumpRow != noDump) writeEventRow();
 }
 
 void streamSample(uint32_t nowMs, const MotionSample& sample, ReadResult result) {
@@ -513,6 +457,50 @@ void streamSample(uint32_t nowMs, const MotionSample& sample, ReadResult result)
   }
   Serial.print(line);
 }
+
+void sampleImuIfDue(uint32_t nowMs) {
+  const uint32_t nowUs = micros();
+  if (!imuReady || static_cast<int32_t>(nowUs - nextSampleUs) < 0) return;
+
+  if (nowUs - nextSampleUs >= samplePeriodUs) {
+    detector.resetWindow();
+    dropDetector.reset();
+    sampleIndex += (nowUs - nextSampleUs) / samplePeriodUs;
+    nextSampleUs = nowUs;
+  }
+  nextSampleUs += samplePeriodUs;
+
+  ++sampleIndex;
+  MotionSample sample;
+  const ReadResult result = readMotion(sample);
+  const bool checkingForDrop = stage == Stage::normal || stage == Stage::fall;
+  if (result == ReadResult::failed) {
+    dropDetector.reset();
+  } else if (checkingForDrop && dropDetector.add(sample.accel, nowMs)) {
+    ++dropCount;
+    lastDropMs = nowMs;
+    dropPending = true;
+    if (stage == Stage::normal) enterStage(Stage::fall, nowMs);
+  }
+  if (result == ReadResult::valid) {
+    invalidSamples = 0;
+    ++validSamples;
+    if (checkingForDrop && detector.add(sample, stage == Stage::fall)) recordEvent(nowMs);
+  } else {
+    if (result == ReadResult::failed) {
+      ++failedReads;
+      if (invalidSamples < sampleRateHz) ++invalidSamples;
+    } else {
+      ++clippedReads;
+      invalidSamples = 0;
+    }
+    detector.resetWindow();
+  }
+  const bool usbRecording = watchCollectionUsb && usbStageAnnounced &&
+      (stage == Stage::collectSeizure || stage == Stage::collectNormal);
+  if ((streamImu || usbRecording) && Serial) streamSample(nowMs, sample, result);
+  if (!watchCollectionUsb) streamBleSample(nowMs, sample, result);
+}
 }  // namespace
 
 void setup() {
@@ -529,54 +517,15 @@ void setup() {
 }
 
 void loop() {
-  if (voicePlaying && nrf_pwm_event_check(NRF_PWM2, NRF_PWM_EVENT_STOPPED)) stopVoice();
+  serviceVoice(buzzerPin);
   const uint32_t nowMs = millis();
   serviceBleCommand(nowMs);
   advanceStage(nowMs);
+  // Show the collection LED and announce the stage before sending samples.
   if (collecting()) updateLeds(nowMs);
   serviceSerial();
   if (collecting()) serviceNotification(nowMs);
-  const uint32_t nowUs = micros();
-  if (imuReady && static_cast<int32_t>(nowUs - nextSampleUs) >= 0) {
-    if (nowUs - nextSampleUs >= samplePeriodUs) {
-      detector.resetWindow();
-      dropDetector.reset();
-      sampleIndex += (nowUs - nextSampleUs) / samplePeriodUs;
-      nextSampleUs = nowUs;
-    }
-    nextSampleUs += samplePeriodUs;
-
-    ++sampleIndex;
-    MotionSample sample;
-    const ReadResult result = readMotion(sample);
-    const bool checkingForDrop = stage == Stage::normal || stage == Stage::fall;
-    if (result == ReadResult::failed) {
-      dropDetector.reset();
-    } else if (checkingForDrop && dropDetector.add(sample.accel, nowMs)) {
-      ++dropCount;
-      lastDropMs = nowMs;
-      dropPending = true;
-      if (stage == Stage::normal) enterStage(Stage::fall, nowMs);
-    }
-    if (result == ReadResult::valid) {
-      invalidSamples = 0;
-      ++validSamples;
-      if (checkingForDrop && detector.add(sample, stage == Stage::fall)) recordEvent(nowMs);
-    } else {
-      if (result == ReadResult::failed) {
-        ++failedReads;
-        if (invalidSamples < sampleRateHz) ++invalidSamples;
-      } else {
-        ++clippedReads;
-        invalidSamples = 0;
-      }
-      detector.resetWindow();
-    }
-    const bool usbRecording = watchCollectionUsb && usbStageAnnounced &&
-        (stage == Stage::collectSeizure || stage == Stage::collectNormal);
-    if ((streamImu || usbRecording) && Serial) streamSample(nowMs, sample, result);
-    if (!watchCollectionUsb) streamBleSample(nowMs, sample, result);
-  }
+  sampleImuIfDue(nowMs);
 
   if (buzzerActive && stage != Stage::alert && millis() - buzzerStartedMs >= buzzerDurationMs) {
     stopBeep();

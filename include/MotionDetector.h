@@ -61,8 +61,8 @@ class MotionDetector {
                                  latest.jerkRms >= triggerJerkRms;
     latest.correlation = 0;
     if (motionCandidate) {
-      latest.correlation = fmaxf(measureRhythm(&MotionSample::accel, accelMean),
-                                measureRhythm(&MotionSample::gyro, gyroMean));
+      latest.correlation = fmaxf(measureRhythm(Sensor::accelerometer, accelMean),
+                                measureRhythm(Sensor::gyroscope, gyroMean));
     }
     // Demonstration thresholds for sustained vigorous, rhythmic wrist motion.
     const bool candidate = motionCandidate && latest.correlation >= triggerCorrelation;
@@ -79,6 +79,8 @@ class MotionDetector {
   const MotionFeatures& features() const { return latest; }
 
  private:
+  enum class Sensor { accelerometer, gyroscope };
+
   MotionSample samples[windowSamples]{};
   MotionFeatures latest;
   float accelMean[3]{};
@@ -130,7 +132,7 @@ class MotionDetector {
     return sqrtf(squaredChanges / (motionWindowSamples - 1)) * accelGPerCount * sampleRateHz;
   }
 
-  float measureRhythm(const int16_t (MotionSample::*axes)[3], const float* mean) const {
+  float measureRhythm(Sensor sensor, const float* mean) const {
     // Look for a reversal and a repeat at a lag of 160–500 ms at 50 Hz.
     constexpr size_t maxRepeatLagSamples = sampleRateHz / 2;
     bool reversed = false;
@@ -140,9 +142,11 @@ class MotionDetector {
       for (size_t i = lag; i < motionWindowSamples; ++i) {
         const MotionSample& first = motionSample(i - lag);
         const MotionSample& second = motionSample(i);
+        const int16_t* firstAxes = sensor == Sensor::accelerometer ? first.accel : first.gyro;
+        const int16_t* secondAxes = sensor == Sensor::accelerometer ? second.accel : second.gyro;
         for (size_t axis = 0; axis < 3; ++axis) {
-          const float a = (first.*axes)[axis] - mean[axis];
-          const float b = (second.*axes)[axis] - mean[axis];
+          const float a = firstAxes[axis] - mean[axis];
+          const float b = secondAxes[axis] - mean[axis];
           dot += a * b;
           firstPower += a * a;
           secondPower += b * b;
