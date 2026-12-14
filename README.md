@@ -20,7 +20,7 @@ Subscribe to Nordic UART TX notifications and write individual ASCII bytes to RX
 | Stage | Behavior | Transition |
 | --- | --- | --- |
 | 0. Normal operation | The board checks for falls. A blinking blue LED indicates an IMU fault. | A fall enters stage 1. |
-| 1. Fall detected | TX sends `DROP t=…ms`. The board continues checking for rhythmic shaking. | Qualifying shaking enters stage 2. Send `r` to return to stage 0. |
+| 1. Fall detected | TX sends `DROP t=…ms`. The board checks for rhythmic shaking for 10 seconds from entry into this stage. | Qualifying shaking enters stage 2. If the window expires or you send `r`, the board returns to stage 0. |
 | 2. Possible seizure warning | Red blinks. `WARNING 20000` reports the milliseconds left to dismiss the warning. | Send `x` (hex `78`) within 20 seconds to return to stage 0. Otherwise the board enters stage 3. |
 | 3. Seizure alert | Red stays on, the piezo sounds, and TX sends an alert such as `ALERT t=12450ms`. The timestamp marks the original detection. | Send `r` (hex `72`) to return to stage 0. |
 | 4. Ready for collection | Blue stays on for 3 seconds. | Enters stage 5 for `s` or stage 6 for `n`. |

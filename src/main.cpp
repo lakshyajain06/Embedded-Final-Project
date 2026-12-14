@@ -10,6 +10,7 @@
 namespace {
 constexpr uint8_t imuAddress = 0x6A;
 constexpr uint32_t samplePeriodUs = 1000000 / sampleRateHz;
+constexpr uint32_t fallWatchDurationMs = 10000;
 constexpr uint32_t warningDurationMs = 20000;
 constexpr uint32_t readyDurationMs = 3000;
 constexpr uint32_t seizureCollectionMs = 15000;
@@ -238,7 +239,7 @@ void serviceBleCommand(uint32_t nowMs) {
       sendBleText("PONG");
       break;
     case '2':
-      if (stage == Stage::fall) {
+      if (stage == Stage::fall && nowMs - stageStartedMs < fallWatchDurationMs) {
         alertTriggerMs = nowMs;
         enterStage(Stage::warning, nowMs);
       } else {
@@ -274,7 +275,9 @@ void serviceBleCommand(uint32_t nowMs) {
 
 void advanceStage(uint32_t nowMs) {
   const uint32_t elapsed = nowMs - stageStartedMs;
-  if (stage == Stage::warning && elapsed >= warningDurationMs) {
+  if (stage == Stage::fall && elapsed >= fallWatchDurationMs) {
+    enterStage(Stage::normal, nowMs);
+  } else if (stage == Stage::warning && elapsed >= warningDurationMs) {
     enterStage(Stage::alert, nowMs);
   } else if (stage == Stage::readyForCollect && elapsed >= readyDurationMs) {
     enterStage(requestedCollection, nowMs);
