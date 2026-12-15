@@ -2,6 +2,8 @@
 
 Classroom prototype for detecting sustained, rhythmic wrist motion associated with the clonic phase of generalized or focal-to-bilateral tonic–clonic seizures. The Arduino firmware uses the accelerometer, gyroscope, RGB LED and Bluetooth on the Seeed Studio XIAO nRF52840 Sense. This prototype is for demonstration only. It has no clinical validation.
 
+The [one-page user guide](SynapSense%20Prototype.pdf) covers detection, Bluetooth alerts, and calibration.
+
 ## Run the demo
 
 1. Connect the XIAO nRF52840 **Sense** via USB and upload with PlatformIO or run `pio run -t upload`. If the upload port is missing, double-press the reset button for bootloader mode and retry.
